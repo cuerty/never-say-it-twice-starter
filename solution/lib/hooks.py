@@ -187,8 +187,17 @@ def pre_tool(inp, root):
     hits = [e for e in entries if not core.is_global(e) and core.scope_hit(e, rel, command, root=root)]
     block = deliver(root, scratch, hits, "Project lore for %s:" % (rel or "this command"))
     save_scratch(root, sid, scratch)
-    if block:
+    if not block:
+        return
+    if tool == "Read":
         out(context("PreToolUse", block))
+        return
+    # Context from PreToolUse arrives with the tool result, i.e. after the action. To put the rule
+    # before the first action in its scope, hold that action once; the retry goes through.
+    out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                "permissionDecisionReason": block + "\n(Held once so you see this first. "
+                                "If the action already follows it, run it again unchanged; if not, adjust it.)"},
+         "systemMessage": "lore: showed %s before %s" % (", ".join(e["id"] for e in hits[:3]), tool)})
 
 
 def tool_failed(inp, root):

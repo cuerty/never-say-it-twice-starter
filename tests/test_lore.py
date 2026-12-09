@@ -128,7 +128,11 @@ class LoreTest(unittest.TestCase):
         self.assertEqual(again, {})
         bash = self.hook("pre-tool", session_id="s9", tool_name="Bash",
                          tool_input={"command": "sed -i s/a/b/ src/billing/invoice.py"})
-        self.assertIn("integer cents", self.ctx(bash))
+        self.assertEqual(bash["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("integer cents", bash["hookSpecificOutput"]["permissionDecisionReason"])
+        retry = self.hook("pre-tool", session_id="s9", tool_name="Bash",
+                          tool_input={"command": "sed -i s/a/b/ src/billing/invoice.py"})
+        self.assertEqual(retry, {})
 
     def test_keyword_scope_on_prompt(self):
         self.lore("add", "--text", "Migrations must be reversible", "--why", "rollbacks", "--keyword", "migration")
@@ -193,7 +197,7 @@ class LoreTest(unittest.TestCase):
         self.lore("add", "--kind", "lesson", "--text", "Run tests with make test", "--why", "pytest lacks env",
                   "--command", "^pytest")
         pre = self.hook("pre-tool", session_id="s2", tool_name="Bash", tool_input={"command": "pytest tests/"})
-        self.assertIn("make test", self.ctx(pre))
+        self.assertIn("make test", pre["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_prompt_with_decision_cue_and_nothing_kept_blocks_stop_once(self):
         self.hook("prompt", prompt="From now on we use tabs, because the linter wants them")
