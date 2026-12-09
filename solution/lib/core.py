@@ -2,8 +2,8 @@
 
 Python 3 standard library only. Every file this plugin writes goes through safe_write().
 """
+import contextlib
 import datetime
-import glob
 import json
 import math
 import os
@@ -75,11 +75,18 @@ SECRET_PATTERNS = [
     ("jwt", r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"),
     ("url with password", r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),
     ("bearer token", r"[Bb]earer\s+[A-Za-z0-9._~+/=-]{16,}"),
+    ("authorization header", r"(?i)authorization:\s*\S+\s+\S{8,}"),
+    ("cli credential", r"(?i)(?<!\S)--?(?:password|passwd|pass|token|secret|api-?key|auth|user)[= ]['\"]?[^\s'\"$<{]\S{3,}"),
+    ("user:password", r"(?<!\S)-u\s*[^\s:]+:\S{4,}"),
+    # 32+ hex chars, except the 40/64-char hashes git and docker print everywhere.
+    # ponytail: misses 40/64-hex secrets that are not in .env; .env values are still caught literally.
+    ("hex key", r"(?<![0-9a-f])(?:[0-9a-f]{32,39}|[0-9a-f]{41,63}|[0-9a-f]{65,})(?![0-9a-f])"),
     # NAME_TOKEN=value, password: value ... ($VAR and <placeholder> references are fine)
     ("assigned secret", r"(?i)[A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credential)[A-Za-z0-9_.-]*['\"]?\s*[:=]\s*['\"]?[^\s'\"$<{][^\s'\"]{5,}"),
 ]
 _SECRET_RES = [(name, re.compile(p)) for name, p in SECRET_PATTERNS]
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_+/=-]{20,}")
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".claude", "target"}
 _SECRETISH_KEY = re.compile(r"(?i)key|secret|token|pass|pwd|auth|cred|private")
 
 
@@ -99,7 +106,10 @@ def _high_entropy(tok):
 def env_values(root):
     """Literal values from the project's .env* files: read to compare, never stored or returned outside."""
     vals = set()
-    files = glob.glob(os.path.join(root, ".env*")) + glob.glob(os.path.join(root, "*", ".env*"))
+    files = []
+    for d, dirs, names in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS and d.count(os.sep) - root.count(os.sep) < 4]
+        files += [os.path.join(d, n) for n in names if n.startswith(".env")]
     for path in files:
         if not os.path.isfile(path) or re.search(r"\.(example|sample|template)$", path):
             continue
@@ -117,13 +127,25 @@ def env_values(root):
                 v = v[1:-1]
             elif " #" in v:
                 v = v.split(" #", 1)[0].strip()
-            if len(v) < 4:
-                continue
-            harmless = re.fullmatch(r"[a-z]+|\d{1,7}|true|false|null|none", v, re.I)
-            if harmless and not (_SECRETISH_KEY.search(key) and len(v) >= 6):
+            # A plain word or a short value (postgres, development, 3000) would make every rule that
+            # mentions it unsavable; the secret patterns still apply to those keys.
+            if len(v) < 6 or re.fullmatch(r"[a-z]+|\d{1,7}|true|false|null|none|localhost(:\d+)?", v, re.I):
                 continue
             vals.add(v)
     return vals
+
+
+def command_shape(command, envvals):
+    """What scratch keeps of a shell command: the program and plain words, every value masked."""
+    out, mask_next = [], False
+    toks = command.split()
+    for t in toks[:4]:
+        plain = re.fullmatch(r"-[A-Za-z]|--[a-z][a-z-]*|[a-z0-9_.][a-z0-9_./-]{0,40}|\.?/[A-Za-z0-9_./-]{1,60}", t)
+        out.append(t if plain and not mask_next else "…")
+        mask_next = bool(re.fullmatch(r"-[puHk]|--(?:password|passwd|pass|token|secret|user|header|auth|api-?key)", t))
+    if len(toks) > 4:
+        out.append("…")
+    return redact(" ".join(out), envvals)
 
 
 def find_secrets(text, envvals):
@@ -171,10 +193,20 @@ def _redact_obj(obj, envvals):
     if isinstance(obj, str):
         return redact(obj, envvals)
     if isinstance(obj, dict):
-        return {redact(str(k), envvals): _redact_obj(v, envvals) for k, v in obj.items()}
+        return {k: _redact_obj(v, envvals) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_redact_obj(v, envvals) for v in obj]
     return obj
+
+
+def check_strict(root, obj):
+    """Raise SecretRefused if a store write of obj would be refused."""
+    envvals = env_values(root)
+    found = set()
+    for s in list(_strings(obj)) + [json.dumps(obj, ensure_ascii=False)]:
+        found.update(find_secrets(s, envvals))
+    if found:
+        raise SecretRefused(", ".join(sorted(found)))
 
 
 def safe_write(root, path, obj, strict):
@@ -201,6 +233,21 @@ def safe_write(root, path, obj, strict):
         f.write(text)
     os.replace(tmp, path)
     return True
+
+
+@contextlib.contextmanager
+def lock(root):
+    """Serialize hooks of one project (parallel tool calls). No store yet: nothing to protect."""
+    if not os.path.isdir(state_dir(root)):
+        yield
+        return
+    with open(os.path.join(state_dir(root), "lock"), "w") as f:
+        try:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass
+        yield
 
 
 def read_json(path, default):
@@ -232,14 +279,22 @@ def save(root, entries, name="lore"):
     safe_write(root, os.path.join(store_dir(root), name + ".json"), {"entries": entries}, strict=True)
 
 
+def move_to_archive(root, keep, moved):
+    """Write the store without `moved` and the archive with it; check both before writing either."""
+    arch = load(root, "archive") + moved
+    check_strict(root, {"entries": arch})
+    check_strict(root, {"entries": keep})
+    save(root, arch, "archive")
+    save(root, keep)
+    c = counters(root)
+    if any(c.pop(e["id"], None) is not None for e in moved):
+        save_counters(root, c)
+
+
 def archive(root, entry, reason):
     """Move an entry out of the store into the archive (never loaded)."""
-    entries = [e for e in load(root) if e["id"] != entry["id"]]
-    arch = load(root, "archive")
-    entry = dict(entry, status="retired", retired=now(), retired_why=reason)
-    arch.append(entry)
-    save(root, arch, "archive")
-    save(root, entries)
+    keep = [e for e in load(root) if e["id"] != entry["id"]]
+    move_to_archive(root, keep, [dict(entry, status="retired", retired=now(), retired_why=reason)])
 
 
 def counters(root):
@@ -369,6 +424,15 @@ def scope_hit(e, rel=None, command=None, prompt=None, root=None):
     return False
 
 
+_WRITES = re.compile(r">|\btee\b|\bsed\s+(-\w*\s+)*-i|\bperl\s+-\w*i|\b(rm|mv|cp|touch|truncate|chmod|ln|mkdir|"
+                     r"rmdir|install|patch|dd)\b|\bgit\s+(checkout|restore|rm|mv|apply)\b")
+
+
+def writes(command):
+    """Does this shell command (probably) change files? Reads like cat/grep/ls do not."""
+    return bool(_WRITES.search(command))
+
+
 def guard_hit(e, tool, rel, command, root):
     g = e.get("guard") or {}
     if not g or tool not in g.get("tools", []):
@@ -376,14 +440,24 @@ def guard_hit(e, tool, rel, command, root):
     if tool == "Bash" and command:
         if g.get("command") and cmd_matches([g["command"]], command):
             return True
-        return bool(g.get("paths")) and any(path_matches(g["paths"], p) for p in command_paths(root, command))
+        return bool(g.get("paths")) and writes(command) and \
+            any(path_matches(g["paths"], p) for p in command_paths(root, command))
     return bool(g.get("paths")) and path_matches(g["paths"], rel)
 
 
 # ---------------------------------------------------------------- end conditions and staleness
 
 
+_BASE = {}
+
+
 def base_branch(root):
+    if root not in _BASE:
+        _BASE[root] = _base_branch(root)
+    return _BASE[root]
+
+
+def _base_branch(root):
     head = git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
     cands = [head] if head else []
     cands += ["main", "master", "origin/main", "origin/master"]
@@ -394,8 +468,11 @@ def base_branch(root):
 
 
 def _is_ancestor(root, a, b):
-    return subprocess.run(["git", "-C", root, "merge-base", "--is-ancestor", a, b],
-                          capture_output=True).returncode == 0
+    try:
+        return subprocess.run(["git", "-C", root, "merge-base", "--is-ancestor", a, b],
+                              capture_output=True, timeout=3).returncode == 0
+    except Exception:
+        return False
 
 
 def branch_merged(root, branch, base_at_add=""):
@@ -412,8 +489,11 @@ def branch_merged(root, branch, base_at_add=""):
         return False
     for ref in (branch, "origin/" + branch):
         tip = git(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
-        # Fast-forward: the branch tip is in base now but was not when the rule was made.
-        if tip and _is_ancestor(root, tip, base) and not _is_ancestor(root, tip, base_at_add):
+        # Fast-forward: the tip is in base now, was not when the rule was made, and the branch had
+        # commits of its own (a branch just created from base has only a "Created from" reflog line).
+        if tip and _is_ancestor(root, tip, base) and not _is_ancestor(root, tip, base_at_add) and \
+                any(l.startswith(("commit", "merge", "rebase", "cherry-pick"))
+                    for l in git(root, "log", "-g", "--format=%gs", ref).splitlines()):
             return True
     return False
 

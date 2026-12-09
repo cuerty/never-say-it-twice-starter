@@ -27,6 +27,11 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+def mark(root):
+    """Note that the person's words were acted on: the Stop hook then does not ask again."""
+    core.safe_write(root, os.path.join(core.state_dir(root), "last-write.json"), {"at": core.now()}, strict=False)
+
+
 def slug(text, taken):
     base = "-".join(re.findall(r"[a-z0-9]+", text.lower())[:5])[:40].strip("-") or "entry"
     sid, n = base, 2
@@ -65,13 +70,18 @@ def cmd_add(a, root):
             datetime.date.fromisoformat(a.until_date)
         except ValueError:
             die("--until-date must be YYYY-MM-DD")
+    if a.until_gone and not os.path.exists(os.path.join(root, a.until_gone)):
+        die("--until-gone %s: that path does not exist now, so the rule would end at once" % a.until_gone)
+    if a.until_exists and os.path.exists(os.path.join(root, a.until_exists)):
+        die("--until-exists %s: that path already exists, so the rule would end at once" % a.until_exists)
     entries = core.load(root)
     by_id = {e["id"]: e for e in entries}
+    archived = {e["id"] for e in core.load(root, "archive")}
     for sid in a.supersedes:
         if sid not in by_id:
             die("no active entry %r to supersede (lore list)" % sid)
     entry = {
-        "id": a.id or slug(a.text, set(by_id) | {e["id"] for e in core.load(root, "archive")}),
+        "id": a.id or slug(a.text, set(by_id) | archived),
         "kind": a.kind, "text": a.text.strip(), "why": (a.why or "").strip(),
         "who": a.who or core.git(root, "config", "user.name") or "the person",
         "when": core.now(),
@@ -84,12 +94,12 @@ def cmd_add(a, root):
         base = core.base_branch(root)
         entry["until"]["base_at_add"] = core.git(root, "rev-parse", base) if base else ""
     if a.guard_path or a.guard_command:
-        tools = a.guard_tools.split(",") if a.guard_tools else \
+        tools = [t.strip() for t in a.guard_tools.split(",") if t.strip()] if a.guard_tools else \
             (EDIT_TOOLS + ["Bash"] if a.guard_path else ["Bash"])
         entry["guard"] = {"tools": tools, "paths": a.guard_path, "command": a.guard_command or "",
                           "block_after": a.block_after}
-    if entry["id"] in by_id:
-        die("id %r is taken" % entry["id"])
+    if entry["id"] in by_id or entry["id"] in archived:
+        die("id %r is taken (active or archived)" % entry["id"])
 
     if not a.force:
         for e in entries:
@@ -107,15 +117,18 @@ def cmd_add(a, root):
             "entries that never fired." % (len(entries), core.MAX_ACTIVE), 4)
 
     try:
-        keep = [e for e in entries if e["id"] not in a.supersedes]
-        core.save(root, keep + [entry])
+        core.check_strict(root, entry)
+        keep = [e for e in entries if e["id"] not in a.supersedes] + [entry]
+        old = [dict(by_id[sid], status="superseded", superseded_by=entry["id"], retired=core.now(),
+                    retired_why="superseded by " + entry["id"]) for sid in a.supersedes]
+        if old:
+            core.move_to_archive(root, keep, old)
+        else:
+            core.save(root, keep)
     except core.SecretRefused as err:
         die("refused: the entry contains what looks like a secret (%s). Nothing was written. "
             "Describe the rule without the value, e.g. name the variable instead." % err, 5)
-    for sid in a.supersedes:
-        old = dict(by_id[sid], status="superseded", superseded_by=entry["id"], retired=core.now(),
-                   retired_why="superseded by " + entry["id"])
-        core.save(root, core.load(root, "archive") + [old], "archive")
+    mark(root)
     print("kept: " + core.fmt(entry))
     scope = core.scope_summary(entry)
     print("  delivered: " + ("when Claude touches " + scope if scope else "at every session start"))
@@ -160,15 +173,17 @@ def cmd_retire(a, root):
         core.archive(root, e, a.reason)
     except core.SecretRefused as err:
         die("refused: the reason looks like it holds a secret (%s)" % err, 5)
+    mark(root)
     print("retired [%s]: %s" % (e["id"], a.reason))
 
 
 def cmd_violated(a, root):
     e = find(root, a.id)
     rec = core.bump(root, e["id"], "violations")
+    mark(root)
     n = rec["violations"]
     g = e.get("guard")
-    if g and n > g.get("block_after", 1):
+    if g and n >= g.get("block_after", 1):
         print("[%s] broken %d times: the next matching action is blocked." % (e["id"], n))
     elif g:
         print("[%s] broken %d time(s): one more and the matching action is blocked." % (e["id"], n))

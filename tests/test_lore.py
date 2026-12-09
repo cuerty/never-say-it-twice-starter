@@ -112,7 +112,7 @@ class LoreTest(unittest.TestCase):
         blob = self.disk()
         for secret in (FAKE_KEY, ENV_SECRET, "Zx81kQpLmN0vB7cR2tY5", "pw123456"):
             self.assertNotIn(secret, blob)
-        self.assertIn("[redacted]", blob)
+        self.assertIn("curl -H …", blob)
 
     # ---- job 3: apply a rule only where it belongs
     def test_scoped_rule_only_in_scope_once_per_session(self):
@@ -268,6 +268,56 @@ class LoreTest(unittest.TestCase):
         r = subprocess.run(["python3", HOOKS, "pre-tool"], input="not json", env=env,
                            capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    # ---- regressions from the review
+    def test_review_command_secrets_never_reach_scratch(self):
+        pw, tok = "Hunter2" + "Pass", "s3cret" + "Passw0rd"
+        long_key = "sk-ant-api03-" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8"
+        for cmd in ["mysql -u root -p" + pw + " shop", "curl -u admin:" + tok + " https://x",
+                    "deploy --token " + tok, "deploy --password " + pw,
+                    "echo " + "x" * 287 + " " + long_key,
+                    "curl -H 'Authorization: Basic " + "QWxhZGRpbjpvcGVuIHNlc2FtZQ" + "' x"]:
+            self.hook("tool-failed", tool_name="Bash", tool_input={"command": cmd}, error="Exit code 1")
+        blob = self.disk()
+        for secret in (pw, tok, "sk-ant", "QWxhZGRp"):
+            self.assertNotIn(secret, blob)
+
+    def test_review_env_word_value_no_endless_hold_and_rule_savable(self):
+        self.write(".env", "POSTGRES_PASSWORD=postgres\n")
+        self.lore("add", "--id", "leave-postgres-config-alone", "--text", "Leave db config alone",
+                  "--why", "ops owns it", "--path", "db/**", "--guard-path", "db/**")
+        self.lore("add", "--text", "Use postgres 16 in CI", "--why", "matches prod")
+        edit = dict(tool_name="Edit", tool_input={"file_path": os.path.join(self.root, "db/x.sql")})
+        self.assertEqual(self.hook("pre-tool", **edit)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertNotIn("permissionDecision", self.hook("pre-tool", **edit)["hookSpecificOutput"])
+
+    def test_review_path_guard_ignores_reads_and_lore_prefix_does_not_bypass(self):
+        self.lore("add", "--text", "Never edit generated files", "--why", "regenerated",
+                  "--guard-path", "src/gen/**", "--block-after", "0")
+        for _ in range(3):
+            out = self.hook("pre-tool", tool_name="Bash", tool_input={"command": "cat src/gen/a.py"})
+            self.assertNotEqual((out.get("hookSpecificOutput") or {}).get("permissionDecision"), "deny")
+        out = self.hook("pre-tool", tool_name="Bash", tool_input={"command": "lore list; echo hi > src/gen/a.py"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_review_fresh_branch_is_not_a_merge_and_ids_are_not_reused(self):
+        self.lore("add", "--text", "Freeze the header", "--why", "redesign", "--until-merged", "redesign")
+        self.write("z.txt", "z")
+        sh(self.root, "git", "add", "z.txt")
+        sh(self.root, "git", "commit", "-qm", "more main")
+        sh(self.root, "git", "branch", "redesign")
+        self.hook("session-start")
+        self.assertEqual(len(self.entries()), 1)
+        self.lore("retire", "freeze-the-header", "--reason", "done")
+        r = self.lore("add", "--id", "freeze-the-header", "--text", "Other", "--why", "x", ok=False)
+        self.assertIn("taken", r.stderr)
+
+    def test_review_counter_bumps_do_not_hide_an_unkept_decision(self):
+        self.lore("add", "--text", "Money in cents", "--why", "rounding", "--path", "src/billing/**")
+        self.hook("prompt", session_id="d", prompt="From now on we use tabs.")
+        self.hook("pre-tool", session_id="d", tool_name="Read",
+                  tool_input={"file_path": os.path.join(self.root, "src/billing/invoice.py")})
+        self.assertEqual(self.hook("stop", session_id="d").get("decision"), "block")
 
 
 if __name__ == "__main__":

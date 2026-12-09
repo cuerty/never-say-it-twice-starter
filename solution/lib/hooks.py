@@ -55,7 +55,7 @@ def save_scratch(root, sid, s):
 
 def store_mtime(root):
     paths = [os.path.join(core.store_dir(root), n) for n in ("lore.json", "archive.json")]
-    paths.append(os.path.join(core.state_dir(root), "counters.json"))
+    paths.append(os.path.join(core.state_dir(root), "last-write.json"))  # touched by every lore command
     return max([os.path.getmtime(p) for p in paths if os.path.exists(p)] or [0])
 
 
@@ -91,7 +91,10 @@ def session_start(inp, root):
 
     ended, stale, verify, live = [], [], [], []
     for e in entries:
-        reason = core.condition_met(root, e)
+        try:
+            reason = core.condition_met(root, e)
+        except Exception:
+            reason = ""
         if reason:
             try:
                 core.archive(root, e, reason)
@@ -102,9 +105,17 @@ def session_start(inp, root):
         live.append(e)
         for bad in core.stale_anchors(root, e):
             stale.append("[%s] %s" % (e["id"], bad))
-        if (e.get("until") or {}).get("text"):
-            verify.append("[%s] ends when: %s" % (e["id"], e["until"]["text"]))
-    stale += core.stale_instruction_paths(root)
+        u = e.get("until") or {}
+        if u.get("text"):
+            verify.append("[%s] ends when: %s" % (e["id"], u["text"]))
+        if u.get("merged") and not core.git(root, "rev-parse", "--verify", "--quiet", u["merged"]) and \
+                not core.git(root, "rev-parse", "--verify", "--quiet", "origin/" + u["merged"]):
+            verify.append("[%s] ends when branch %s is merged; the branch is gone, so it may have been squash- "
+                          "or rebase-merged: check `git log`" % (e["id"], u["merged"]))
+    try:
+        stale += core.stale_instruction_paths(root)
+    except Exception:
+        pass
 
     scratch = load_scratch(root, sid)
     glob_entries = [e for e in live if core.is_global(e)]
@@ -161,13 +172,13 @@ def target(inp, root):
     return tool, rel, command
 
 
-OWN = re.compile(r"(^|[;&|]\s*)lore\s")
+OWN = re.compile(r"\s*lore\s[^;&|`$()<>\n]*")
 
 
 def pre_tool(inp, root):
     sid = inp.get("session_id", "")
     tool, rel, command = target(inp, root)
-    if OWN.search(command):
+    if OWN.fullmatch(command):
         return
     entries = core.load(root)
     if not entries:
@@ -189,7 +200,6 @@ def pre_tool(inp, root):
                                         "again: that counts as a break, and later breaks are blocked." % core.fmt(e)},
                  "systemMessage": "lore: held %s (rule %s)" % (tool, e["id"])})
             return
-        core.bump(root, e["id"], "violations")
         if n >= limit:
             reason = ("Blocked by project rule [%s]: %s%s (%s, %s). It has been broken %d time(s) before, so "
                       "it is now enforced. Do it another way. If the person says it no longer applies: "
@@ -201,6 +211,7 @@ def pre_tool(inp, root):
                                         "permissionDecisionReason": reason},
                  "systemMessage": "lore: blocked %s (rule %s, broken %d times before)" % (tool, e["id"], n)})
             return
+        core.bump(root, e["id"], "violations")
         out(context("PreToolUse", "This action broke project rule %s. It was allowed and counted (break %d of "
                     "%d allowed); the next one will be blocked." % (core.fmt(e), n + 1, limit),
                     systemMessage="lore: rule %s broken (%d of %d allowed, reminded)" % (e["id"], n + 1, limit)))
@@ -210,7 +221,9 @@ def pre_tool(inp, root):
     save_scratch(root, sid, scratch)
     if not block:
         return
-    if tool == "Read":
+    if tool == "Read" or (tool == "Bash" and not core.writes(command) and
+                          not any(core.cmd_matches((e.get("scope") or {}).get("commands", []), command)
+                                  for e in hits)):
         out(context("PreToolUse", block))
         return
     # Context from PreToolUse arrives with the tool result, i.e. after the action. To put the rule
@@ -226,13 +239,14 @@ def tool_failed(inp, root):
         return
     sid = inp.get("session_id", "")
     command = (inp.get("tool_input") or {}).get("command", "")
-    if not command or OWN.search(command):
+    if not command or OWN.fullmatch(command):
         return
     first = (inp.get("error") or "").splitlines()[:1]
     m = re.match(r"Exit code (\d+)", first[0]) if first else None
     scratch = load_scratch(root, sid)
     # Only the command and its exit code: never the output.
-    scratch["fails"] = (scratch["fails"] + [{"cmd": command[:300], "code": int(m.group(1)) if m else None}])[-5:]
+    shape = core.command_shape(command, core.env_values(root))
+    scratch["fails"] = (scratch["fails"] + [{"cmd": shape, "code": int(m.group(1)) if m else None}])[-5:]
     hits = [e for e in core.load(root) if e.get("kind") == "lesson" and core.scope_hit(e, command=command, root=root)]
     block = deliver(root, scratch, hits, "Project lore about this failure:")
     save_scratch(root, sid, scratch)
@@ -251,6 +265,8 @@ def _words(cmd):
 def worked_instead(failed, cmd):
     """A later successful command that plausibly replaced the failed one (Claude judges at Stop)."""
     w = _words(cmd)
+    if not w or w == _words(failed):
+        return False
     if not w or w[0].split("/")[-1] in EXPLORE or (w[0] == "git" and w[1:2] in (["status"], ["log"], ["diff"])):
         return False
     return _words(failed)[:2] != w[:2]
@@ -261,22 +277,23 @@ def tool_ok(inp, root):
         return
     sid = inp.get("session_id", "")
     command = (inp.get("tool_input") or {}).get("command", "")
-    if not command or OWN.search(command):
+    if not command or OWN.fullmatch(command):
         return
     scratch = load_scratch(root, sid)
     resp = inp.get("tool_response")
     output = json.dumps(resp) if not isinstance(resp, str) else resp
+    shape = core.command_shape(command, core.env_values(root))
     if FAILED_OUTPUT.search(output.replace("\\n", "\n")):
-        scratch["fails"] = (scratch["fails"] + [{"cmd": command[:300], "code": "0, output shows a failure"}])[-5:]
+        scratch["fails"] = (scratch["fails"] + [{"cmd": shape, "code": "0, output shows a failure"}])[-5:]
         save_scratch(root, sid, scratch)
         return
     if not scratch["fails"]:
         return
     for f in reversed(scratch["fails"]):
-        if worked_instead(f["cmd"], command):
+        if worked_instead(f["cmd"], shape):
             scratch["fails"].remove(f)
             scratch["candidates"] = (scratch["candidates"] + [
-                {"failed": f["cmd"], "code": f["code"], "worked": command[:300]}])[-3:]
+                {"failed": f["cmd"], "code": f["code"], "worked": shape}])[-3:]
             save_scratch(root, sid, scratch)
             return
 
@@ -314,7 +331,8 @@ def main():
     try:
         inp = json.load(sys.stdin)
         root = core.project_root(inp.get("cwd"))
-        HANDLERS[sys.argv[1]](inp, root)
+        with core.lock(root):
+            HANDLERS[sys.argv[1]](inp, root)
     except Exception as err:  # fail open
         if os.environ.get("LORE_DEBUG"):
             raise
