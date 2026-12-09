@@ -45,7 +45,7 @@ command output is ever written. `add` dedupes (similar text: refuse, name the tw
 |---|---|---|
 | SessionStart | expire entries whose `until` is met (archive), check anchors and `CLAUDE.md` paths for staleness, inject global entries + a one-line index of scoped ones, list free-text conditions to verify | "lore: 3 global, 5 scoped; retired 1 (branch redesign merged); stale 1" |
 | UserPromptSubmit | regex only: inject entries whose task keywords match; flag "this looks like a decision/correction" in scratch (no prompt text kept) | nothing |
-| PreToolUse | inject entries scoped to the file or command, once per session each; guard hit: count a violation and remind, at 2+ violations deny with the rule and its why | the deny reason |
+| PreToolUse | entries scoped to the file or command, once per session each: attached to a Read, or the first Edit/Write/Bash is held once with the rule as the reason (context from PreToolUse would arrive after the action). Guard hit: unseen rule held once, then a break is allowed and counted, then denied with the rule and its why | the hold or deny reason |
 | PostToolUseFailure | Bash: note the failing command (redacted, no output) in scratch; inject matching lessons | nothing |
 | PostToolUse | Bash success of a similar command after a failure: queue a lesson candidate | nothing |
 | Stop / PreCompact | if the turn has an unrecorded candidate or flagged decision, block once and ask Claude to record it with `lore` (or say why not). Guard: `stop_hook_active`, one block per flag | Claude records it, then stops |
@@ -62,5 +62,5 @@ command output is ever written. `add` dedupes (similar text: refuse, name the tw
    the lesson, scoped to the command. Next session, before `pytest` runs, PreToolUse delivers the lesson.
 5. **Clean instructions.** `lore add` refuses duplicates and conflicts, `--supersedes` archives the old entry, and it
    names the `CLAUDE.md` line to edit in place. `lore lint` reports long files, duplicate lines, stale paths.
-6. **Stop repeat breaks.** A rule with a guard: first break is allowed with a reminder and counted; from the second
-   the action is denied with the rule and its why. Corrections ("I told you…") make Claude run `lore violated ID`.
+6. **Stop repeat breaks.** A rule with a guard: shown first (action held once), then a break is allowed with a
+   reminder and counted, then the action is denied with the rule and its why. Corrections ("I told you…") make Claude run `lore violated ID`.
