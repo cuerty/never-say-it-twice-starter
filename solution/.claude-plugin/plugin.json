@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Project memory for Claude Code: keeps decisions, scoped and temporary rules, and lessons from failures, with why, who and when; delivers each at the moment it matters, retires it when its end condition is met, and blocks a rule that keeps getting broken.",
   "author": {
-    "name": "cuerty"
+    "name": "Angel Freire"
   },
   "license": "MIT",
   "keywords": [
