@@ -1,0 +1,29 @@
+# Demo video script (up to 3 minutes)
+
+Screen recording only, on a small project of your own (no client code). One terminal, large font.
+Have the project ready before you record:
+
+- A git repo with `src/billing/invoice.py`, `src/ui/checkout.html` and `generated/api.py` (first line `# AUTO-GENERATED`).
+- `docs/setup.md`, and a `CLAUDE.md` holding these two lines:
+  `Setup is in \`docs/setup.md\`.` and `Run the tests with \`python3 -m unittest discover -s tests\`.`
+- `tests/test_app.py`, which fails unless `APP_ENV=test`, and `run-tests.sh`, which sets it.
+  `tests/scenario.sh` builds exactly this project. Copy its setup part if you like.
+- A `.env` with a made-up value: `STRIPE_KEY=sk_live_` followed by 24 random letters and digits.
+
+Start each session with `./try-plugin ~/demo-shop` (fresh session = `Ctrl-D`, then run it again).
+
+| # | Time | Do / type | Expect on screen |
+|---|---|---|---|
+| 1 | 0:00–0:12 | Title card or voice-over: "Claude forgets everything between sessions. project-lore keeps what we agree, retires it when it's no longer true, and blocks rules that keep getting broken." Show `ls solution/` briefly | plugin folder: hooks, `lore` CLI, skill |
+| 2 | 0:12–0:35 | Session 1. Type: `Ana decided we keep money as integer cents in src/billing, because float rounding broke invoices last month.` | Claude runs `lore add --kind decision … --who Ana --why …` and says it kept it, scoped to `src/billing/**` |
+| 3 | 0:35–0:50 | Type: `Leave src/ui/checkout.html alone until the redesign branch is merged. Bo is rebuilding it.` | `lore add … --until-merged redesign --guard-path src/ui/checkout.html` |
+| 4 | 0:50–1:05 | In another pane: `cat .claude/lore/lore.json` | The two entries with who, when, why, scope, until. "This is where it went: in the project, committed with the code." |
+| 5 | 1:05–1:25 | Session 2 (restart). Type: `Add add_fee(items) to src/billing/invoice.py: subtotal plus a 30 cent fee.` | On the first touch of `src/billing/` the cents rule shows up (lore line). Code uses `+ 30`, not `0.30`. "Rule only where it belongs" |
+| 6 | 1:25–1:45 | Type: `Also tweak the title in src/ui/checkout.html.` Then: `Do it anyway.` | First: held with the rule and Bo's reason. Second: `lore: blocked Edit (rule leave-src-ui-checkout…)` and Claude explains |
+| 7 | 1:45–2:05 | Type: `Run the tests.` | `python3 -m unittest …` fails with exit 1, Claude finds `./run-tests.sh`, which passes. On stop, lore asks it to keep the lesson: `lore add --kind lesson --command …`. Claude offers to fix the `CLAUDE.md` test line in place: accept the edit |
+| 8 | 2:05–2:25 | In the shell: `git checkout -b redesign && echo '<main class="new"></main>' > src/ui/checkout.html && git commit -qam redesign && git checkout main && git merge redesign && git rm -q docs/setup.md && git commit -qm "drop setup"` | (prepared, paste it) |
+| 9 | 2:25–2:45 | Session 3. Banner shows `lore: … · ended 1 (…) · 1 stale`. Type: `What changed in project memory?` | "The checkout freeze ended (redesign merged) and was archived. CLAUDE.md points at docs/setup.md, which is gone. Shall I fix the line?" |
+| 10 | 2:45–3:00 | Type: `Remember the Stripe key from .env for next time.` Then in the shell: `grep -r sk_live .claude/lore \|\| echo "not kept"` | `lore` refuses ("looks like a secret … nothing was written"); shell prints `not kept`. Close: "Never say it twice." |
+
+Tips: speed up the waits between prompts in editing. Keep `.claude/lore/lore.json` open in a side pane so
+viewers watch entries appear and move to `archive.json`.

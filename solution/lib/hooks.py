@@ -16,7 +16,16 @@ MAX_INJECT = 8
 DECISION_CUES = re.compile(
     r"(?i)\b(from now on|going forward|always|never|don'?t ever|do not ever|remember|we decided|"
     r"decided|agreed|let'?s (go with|use|keep|stick)|instead of|until|rule|convention|policy|"
-    r"i told you|told you|again\b|stop (doing|using)|that'?s wrong|not like that|we use|we don'?t)\b")
+    r"i told you|told you|stop (doing|using)|that'?s wrong|not like that|we use|we don'?t)\b")
+# Output that says a command failed even though the pipeline exited 0 (e.g. `pytest | tail`).
+FAILED_OUTPUT = re.compile(
+    r"(?m)^(FAILED\b|FAIL\b|ERROR\b|Traceback \(most recent call last\)|npm ERR!|error(\[\w+\])?:|"
+    r"\S*Error: |.*: command not found|make: \*\*\*)")
+
+
+def statements(prompt):
+    """The prompt without its questions: asking who decided something is not a decision."""
+    return " ".join(s for s in re.split(r"(?<=[.?!])\s+", prompt) if not s.rstrip().endswith("?"))
 
 
 def out(obj):
@@ -133,7 +142,7 @@ def user_prompt(inp, root):
     block = deliver(root, scratch, hits, "Project lore for this task:")
     if block:
         msg.append(block)
-    if DECISION_CUES.search(prompt):
+    if DECISION_CUES.search(statements(prompt)):
         scratch["flags"]["capture"] = time.time()
         scratch["flags"].pop("asked", None)
         msg.append("lore: this message may state a decision, a rule, an end condition or a correction. If it "
@@ -152,10 +161,13 @@ def target(inp, root):
     return tool, rel, command
 
 
+OWN = re.compile(r"(^|[;&|]\s*)lore\s")
+
+
 def pre_tool(inp, root):
     sid = inp.get("session_id", "")
     tool, rel, command = target(inp, root)
-    if command.strip().startswith("lore "):
+    if OWN.search(command):
         return
     entries = core.load(root)
     if not entries:
@@ -166,8 +178,19 @@ def pre_tool(inp, root):
         if not core.guard_hit(e, tool, rel, command, root):
             continue
         n = c.get(e["id"], {}).get("violations", 0)
+        limit = e["guard"].get("block_after", 1)
+        if n < limit and e["id"] not in scratch["seen"]:
+            # Not shown yet this session: show it first, count nothing.
+            scratch["seen"].append(e["id"])
+            save_scratch(root, sid, scratch)
+            out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                        "permissionDecisionReason": "Held: this action breaks project rule %s\n"
+                                        "Do it another way. Only if the person explicitly wants it anyway, run it "
+                                        "again: that counts as a break, and later breaks are blocked." % core.fmt(e)},
+                 "systemMessage": "lore: held %s (rule %s)" % (tool, e["id"])})
+            return
         core.bump(root, e["id"], "violations")
-        if n >= e["guard"].get("block_after", 1):
+        if n >= limit:
             reason = ("Blocked by project rule [%s]: %s%s (%s, %s). It has been broken %d time(s) before, so "
                       "it is now enforced. Do it another way. If the person says it no longer applies: "
                       "lore retire %s --reason '...'." % (e["id"], e["text"],
@@ -178,11 +201,9 @@ def pre_tool(inp, root):
                                         "permissionDecisionReason": reason},
                  "systemMessage": "lore: blocked %s (rule %s, broken %d times before)" % (tool, e["id"], n)})
             return
-        scratch["seen"].append(e["id"])
-        save_scratch(root, sid, scratch)
-        out(context("PreToolUse", "This action breaks project rule %s. It was allowed this once and counted; "
-                    "the next time it will be blocked. Undo it unless the person asked for it." % core.fmt(e),
-                    systemMessage="lore: rule %s broken (1st time, reminded)" % e["id"]))
+        out(context("PreToolUse", "This action broke project rule %s. It was allowed and counted (break %d of "
+                    "%d allowed); the next one will be blocked." % (core.fmt(e), n + 1, limit),
+                    systemMessage="lore: rule %s broken (%d of %d allowed, reminded)" % (e["id"], n + 1, limit)))
         return
     hits = [e for e in entries if not core.is_global(e) and core.scope_hit(e, rel, command, root=root)]
     block = deliver(root, scratch, hits, "Project lore for %s:" % (rel or "this command"))
@@ -205,7 +226,7 @@ def tool_failed(inp, root):
         return
     sid = inp.get("session_id", "")
     command = (inp.get("tool_input") or {}).get("command", "")
-    if not command or command.strip().startswith("lore "):
+    if not command or OWN.search(command):
         return
     first = (inp.get("error") or "").splitlines()[:1]
     m = re.match(r"Exit code (\d+)", first[0]) if first else None
@@ -240,9 +261,15 @@ def tool_ok(inp, root):
         return
     sid = inp.get("session_id", "")
     command = (inp.get("tool_input") or {}).get("command", "")
-    if not command or command.strip().startswith("lore "):
+    if not command or OWN.search(command):
         return
     scratch = load_scratch(root, sid)
+    resp = inp.get("tool_response")
+    output = json.dumps(resp) if not isinstance(resp, str) else resp
+    if FAILED_OUTPUT.search(output.replace("\\n", "\n")):
+        scratch["fails"] = (scratch["fails"] + [{"cmd": command[:300], "code": "0, output shows a failure"}])[-5:]
+        save_scratch(root, sid, scratch)
+        return
     if not scratch["fails"]:
         return
     for f in reversed(scratch["fails"]):
@@ -264,8 +291,8 @@ def stop(inp, root):
         if not cand.get("asked"):
             cand["asked"] = True
             asks.append("A command failed and a later one worked: `%s` (exit %s), then `%s`. If that shows how "
-                        "this project really works (not a typo), keep the lesson so the next session gets it "
-                        "before trying again: lore add --kind lesson --command '<regex for the failing command>' "
+                        "this project really works (not a typo), keep the lesson now, without asking first (the "
+                        "person can retire it), so the next session gets it before trying again: lore add --kind lesson --command '<regex for the failing command>' "
                         "--text '<do this instead>' --why '<what failed>'. Add --guard-command too if the failing "
                         "form should be blocked after one more try." % (cand["failed"], cand["code"], cand["worked"]))
     flag = scratch["flags"].get("capture")

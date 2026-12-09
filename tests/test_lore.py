@@ -89,6 +89,9 @@ class LoreTest(unittest.TestCase):
         # and CLAUDE.md's contradicting line is pointed out for an in-place edit
         r = self.lore("add", "--text", "Use pnpm for installs", "--force")
         self.assertIn("CLAUDE.md:4", r.stdout)
+        r = self.lore("add", "--kind", "lesson", "--text", "Start with the launcher script", "--why", "env",
+                      "--command", r"app\.py")
+        self.assertIn("CLAUDE.md:3", r.stdout)
 
     # ---- secret gate
     def test_secrets_never_reach_disk(self):
@@ -199,6 +202,16 @@ class LoreTest(unittest.TestCase):
         pre = self.hook("pre-tool", session_id="s2", tool_name="Bash", tool_input={"command": "pytest tests/"})
         self.assertIn("make test", pre["hookSpecificOutput"]["permissionDecisionReason"])
 
+    def test_piped_failure_counts_and_questions_do_not_flag(self):
+        self.hook("tool-ok", tool_name="Bash", tool_input={"command": "python3 -m pytest 2>&1 | tail -5"},
+                  tool_response={"stdout": "x\nFAILED tests/test_a.py::t - AssertionError\n", "stderr": ""})
+        self.hook("tool-ok", tool_name="Bash", tool_input={"command": "./run-tests.sh"},
+                  tool_response={"stdout": "OK\n", "stderr": ""})
+        self.assertIn("./run-tests.sh", self.hook("stop")["reason"])
+        self.assertNotIn("AssertionError", self.disk())
+        self.hook("prompt", session_id="q", prompt="Why do we use cents, and who decided it? One line.")
+        self.assertEqual(self.hook("stop", session_id="q"), {})
+
     def test_prompt_with_decision_cue_and_nothing_kept_blocks_stop_once(self):
         self.hook("prompt", prompt="From now on we use tabs, because the linter wants them")
         out = self.hook("stop")
@@ -228,9 +241,11 @@ class LoreTest(unittest.TestCase):
         self.lore("add", "--text", "Never edit generated files in src/gen", "--why", "they are overwritten",
                   "--path", "src/gen/**", "--guard-path", "src/gen/**")
         edit = dict(tool_name="Write", tool_input={"file_path": os.path.join(self.root, "src/gen/a.py")})
+        held = self.hook("pre-tool", **edit)
+        self.assertEqual(held["hookSpecificOutput"]["permissionDecision"], "deny")  # shown, not counted
         first = self.hook("pre-tool", **edit)
         self.assertNotIn("permissionDecision", first["hookSpecificOutput"])
-        self.assertIn("next time it will be blocked", self.ctx(first))
+        self.assertIn("next one will be blocked", self.ctx(first))
         second = self.hook("pre-tool", session_id="s2", **edit)
         self.assertEqual(second["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("they are overwritten", second["hookSpecificOutput"]["permissionDecisionReason"])

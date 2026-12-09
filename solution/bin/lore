@@ -44,9 +44,11 @@ def scopes_overlap(a, b):
             for p in sa.get("paths", []) for q in sb.get("paths", []))
 
 
-def claude_md_overlaps(root, text):
+def claude_md_overlaps(root, entry):
+    """CLAUDE.md lines that say something close, or name the command a lesson is about."""
     return ["%s:%d: %s" % (name, n, line.strip()) for name, n, line in core.instruction_lines(root)
-            if line.strip() and core.similarity(text, line) >= 0.3]
+            if line.strip() and (core.similarity(entry["text"], line) >= 0.3 or
+                                 core.cmd_matches(entry["scope"]["commands"], line))]
 
 
 def cmd_add(a, root):
@@ -121,7 +123,7 @@ def cmd_add(a, root):
         print("  guard: breaking it is reminded once, then blocked")
     for sid in a.supersedes:
         print("  archived [%s] (superseded)" % sid)
-    hits = claude_md_overlaps(root, entry["text"])
+    hits = claude_md_overlaps(root, entry)
     if hits:
         print("  CLAUDE.md says something close. Edit that line in place with the Edit tool (or remove it) "
               "so the instruction lives in one place:")
@@ -207,7 +209,7 @@ def cmd_lint(a, root):
             if line.strip() and core.similarity(e["text"], line) >= DUP:
                 problems.append("duplicate: [%s] is also %s:%d: remove one copy" % (e["id"], name, n))
     c = core.counters(root)
-    month_ago = (datetime.datetime.utcnow() - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+    month_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
     for e in entries:
         used = c.get(e["id"], {}).get("last_used", "")
         if not core.is_global(e) and e["when"][:10] < month_ago and used[:10] < month_ago:
