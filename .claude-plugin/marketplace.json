@@ -1,11 +1,13 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": {
+    "name": "cuerty"
+  },
   "plugins": [
     {
-      "name": "never-say-it-twice",
+      "name": "project-lore",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Project memory for Claude Code: decisions with why, scoped and temporary rules, lessons from failures, and enforcement of rules that keep getting broken."
     }
   ]
 }

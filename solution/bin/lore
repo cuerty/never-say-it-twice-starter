@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""lore: the only writer of the project's lore store (.claude/lore/lore.json).
+
+  lore add --text "..." --why "..." [scope, end condition, anchors, guard]   record a rule, decision or lesson
+  lore list [--archive]            active entries (or the archive)
+  lore show ID                     one entry, with counters
+  lore retire ID --reason "..."    move an entry to the archive
+  lore violated ID                 count a break of a rule (2nd break of a guarded rule is blocked)
+  lore status                      end conditions, stale anchors, stale CLAUDE.md paths
+  lore lint                        duplicates, conflicts, size, rules that never fire, CLAUDE.md health
+"""
+import argparse
+import datetime
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import core  # noqa: E402
+
+DUP, OVERLAP = 0.75, 0.4
+EDIT_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+
+
+def die(msg, code=1):
+    print("lore: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def slug(text, taken):
+    base = "-".join(re.findall(r"[a-z0-9]+", text.lower())[:5])[:40].strip("-") or "entry"
+    sid, n = base, 2
+    while sid in taken:
+        sid, n = "%s-%d" % (base, n), n + 1
+    return sid
+
+
+def scopes_overlap(a, b):
+    if core.is_global(a) or core.is_global(b):
+        return True
+    sa, sb = a.get("scope", {}), b.get("scope", {})
+    return any(set(sa.get(k, [])) & set(sb.get(k, [])) for k in ("paths", "commands", "keywords")) or \
+        any(core.glob_re(p).match(q.rstrip("*/")) or core.glob_re(q).match(p.rstrip("*/"))
+            for p in sa.get("paths", []) for q in sb.get("paths", []))
+
+
+def claude_md_overlaps(root, text):
+    return ["%s:%d: %s" % (name, n, line.strip()) for name, n, line in core.instruction_lines(root)
+            if line.strip() and core.similarity(text, line) >= 0.3]
+
+
+def cmd_add(a, root):
+    for field in ("text", "why"):
+        if len(getattr(a, field) or "") > core.MAX_FIELD:
+            die("--%s is over %d characters: say it shorter" % (field, core.MAX_FIELD))
+    for rx in a.command + ([a.guard_command] if a.guard_command else []):
+        try:
+            re.compile(rx)
+        except re.error as err:
+            die("bad regex %r: %s" % (rx, err))
+    if a.until_date:
+        try:
+            datetime.date.fromisoformat(a.until_date)
+        except ValueError:
+            die("--until-date must be YYYY-MM-DD")
+    entries = core.load(root)
+    by_id = {e["id"]: e for e in entries}
+    for sid in a.supersedes:
+        if sid not in by_id:
+            die("no active entry %r to supersede (lore list)" % sid)
+    entry = {
+        "id": a.id or slug(a.text, set(by_id) | {e["id"] for e in core.load(root, "archive")}),
+        "kind": a.kind, "text": a.text.strip(), "why": (a.why or "").strip(),
+        "who": a.who or core.git(root, "config", "user.name") or "the person",
+        "when": core.now(),
+        "scope": {"paths": a.path, "commands": a.command, "keywords": a.keyword},
+        "until": {"merged": a.until_merged or "", "date": a.until_date or "", "exists": a.until_exists or "",
+                  "gone": a.until_gone or "", "text": a.until or ""},
+        "anchors": a.anchor, "status": "active",
+    }
+    if a.until_merged:
+        base = core.base_branch(root)
+        entry["until"]["base_at_add"] = core.git(root, "rev-parse", base) if base else ""
+    if a.guard_path or a.guard_command:
+        tools = a.guard_tools.split(",") if a.guard_tools else \
+            (EDIT_TOOLS + ["Bash"] if a.guard_path else ["Bash"])
+        entry["guard"] = {"tools": tools, "paths": a.guard_path, "command": a.guard_command or "",
+                          "block_after": a.block_after}
+    if entry["id"] in by_id:
+        die("id %r is taken" % entry["id"])
+
+    if not a.force:
+        for e in entries:
+            if e["id"] in a.supersedes:
+                continue
+            sim = core.similarity(entry["text"], e["text"])
+            if sim >= DUP:
+                die("this is already kept as [%s] %s\n  If it replaces it: add --supersedes %s. "
+                    "Nothing new to add? Do nothing." % (e["id"], e["text"], e["id"]), 3)
+            if sim >= OVERLAP and scopes_overlap(entry, e):
+                die("this overlaps [%s] %s\n  If the new one replaces it: --supersedes %s. "
+                    "If both are true and separate: --force." % (e["id"], e["text"], e["id"]), 3)
+    if len(entries) - len(a.supersedes) >= core.MAX_ACTIVE:
+        die("the store holds %d active entries (budget %d). Retire some first: lore lint shows "
+            "entries that never fired." % (len(entries), core.MAX_ACTIVE), 4)
+
+    try:
+        keep = [e for e in entries if e["id"] not in a.supersedes]
+        core.save(root, keep + [entry])
+    except core.SecretRefused as err:
+        die("refused: the entry contains what looks like a secret (%s). Nothing was written. "
+            "Describe the rule without the value, e.g. name the variable instead." % err, 5)
+    for sid in a.supersedes:
+        old = dict(by_id[sid], status="superseded", superseded_by=entry["id"], retired=core.now(),
+                   retired_why="superseded by " + entry["id"])
+        core.save(root, core.load(root, "archive") + [old], "archive")
+    print("kept: " + core.fmt(entry))
+    scope = core.scope_summary(entry)
+    print("  delivered: " + ("when Claude touches " + scope if scope else "at every session start"))
+    if entry.get("guard"):
+        print("  guard: breaking it is reminded once, then blocked")
+    for sid in a.supersedes:
+        print("  archived [%s] (superseded)" % sid)
+    hits = claude_md_overlaps(root, entry["text"])
+    if hits:
+        print("  CLAUDE.md says something close. Edit that line in place with the Edit tool (or remove it) "
+              "so the instruction lives in one place:")
+        for h in hits[:3]:
+            print("    " + h)
+
+
+def cmd_list(a, root):
+    entries = core.load(root, "archive" if a.archive else "lore")
+    if not entries:
+        print("lore: nothing kept yet" if not a.archive else "lore: archive is empty")
+    for e in entries:
+        scope = core.scope_summary(e)
+        print(core.fmt(e) + ("  Scope: " + scope if scope else "  Scope: global") +
+              ("  Retired: " + e.get("retired_why", "") if a.archive else ""))
+
+
+def find(root, eid):
+    for e in core.load(root):
+        if e["id"] == eid:
+            return e
+    die("no active entry %r (lore list)" % eid)
+
+
+def cmd_show(a, root):
+    import json
+    e = find(root, a.id)
+    print(json.dumps(dict(e, counters=core.counters(root).get(a.id, {})), indent=2))
+
+
+def cmd_retire(a, root):
+    e = find(root, a.id)
+    try:
+        core.archive(root, e, a.reason)
+    except core.SecretRefused as err:
+        die("refused: the reason looks like it holds a secret (%s)" % err, 5)
+    print("retired [%s]: %s" % (e["id"], a.reason))
+
+
+def cmd_violated(a, root):
+    e = find(root, a.id)
+    rec = core.bump(root, e["id"], "violations")
+    n = rec["violations"]
+    g = e.get("guard")
+    if g and n > g.get("block_after", 1):
+        print("[%s] broken %d times: the next matching action is blocked." % (e["id"], n))
+    elif g:
+        print("[%s] broken %d time(s): one more and the matching action is blocked." % (e["id"], n))
+    else:
+        print("[%s] broken %d time(s). It has no guard, so it can only be reminded. Add one so the "
+              "action can be blocked: lore add ... --guard-path GLOB or --guard-command REGEX "
+              "--supersedes %s" % (e["id"], n, e["id"]))
+
+
+def status_lines(root):
+    out = []
+    for e in core.load(root):
+        reason = core.condition_met(root, e)
+        if reason:
+            out.append("ends: [%s] %s" % (e["id"], reason))
+        for bad in core.stale_anchors(root, e):
+            out.append("stale: [%s] %s" % (e["id"], bad))
+        if (e.get("until") or {}).get("text"):
+            out.append("verify: [%s] ends when: %s" % (e["id"], e["until"]["text"]))
+    out += ["stale: " + s for s in core.stale_instruction_paths(root)]
+    return out
+
+
+def cmd_status(a, root):
+    lines = status_lines(root)
+    print("\n".join(lines) if lines else "lore: every entry still holds")
+
+
+def cmd_lint(a, root):
+    entries, problems = core.load(root), []
+    for i, e in enumerate(entries):
+        for f in entries[i + 1:]:
+            sim = core.similarity(e["text"], f["text"])
+            if sim >= OVERLAP and scopes_overlap(e, f):
+                problems.append("overlap: [%s] and [%s] (%.0f%% alike): keep one, supersede the other"
+                                % (e["id"], f["id"], sim * 100))
+        for name, n, line in core.instruction_lines(root):
+            if line.strip() and core.similarity(e["text"], line) >= DUP:
+                problems.append("duplicate: [%s] is also %s:%d: remove one copy" % (e["id"], name, n))
+    c = core.counters(root)
+    month_ago = (datetime.datetime.utcnow() - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+    for e in entries:
+        used = c.get(e["id"], {}).get("last_used", "")
+        if not core.is_global(e) and e["when"][:10] < month_ago and used[:10] < month_ago:
+            problems.append("unused: [%s] has not fired in 30 days: lore retire %s --reason 'never fires'"
+                            % (e["id"], e["id"]))
+    seen = {}
+    for name, n, line in core.instruction_lines(root):
+        key = line.strip().lower()
+        if len(key) > 20 and not key.startswith(("#", "<", "|", "```")):
+            if key in seen:
+                problems.append("duplicate line: %s:%d repeats line %d" % (name, n, seen[key]))
+            seen.setdefault(key, n)
+        if n == 201:
+            problems.append("long: %s is over 200 lines: move scoped rules into lore" % name)
+    if len(entries) > core.MAX_ACTIVE * 0.8:
+        problems.append("size: %d of %d active entries" % (len(entries), core.MAX_ACTIVE))
+    problems += status_lines(root)
+    print("\n".join(problems) if problems else "lore: clean (%d entries)" % len(entries))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="lore", description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    ad = sub.add_parser("add", help="keep a rule, decision or lesson")
+    ad.add_argument("--text", required=True, help="the rule itself, one sentence")
+    ad.add_argument("--why", default="", help="the reason the person gave")
+    ad.add_argument("--kind", choices=["rule", "decision", "lesson"], default="rule")
+    ad.add_argument("--who", help="who said it (default: git user.name)")
+    ad.add_argument("--id")
+    ad.add_argument("--path", action="append", default=[], help="glob: deliver when a matching file is touched")
+    ad.add_argument("--command", action="append", default=[], help="regex: deliver before a matching Bash command")
+    ad.add_argument("--keyword", action="append", default=[], help="deliver when a prompt names this task word")
+    ad.add_argument("--until-merged", metavar="BRANCH")
+    ad.add_argument("--until-date", metavar="YYYY-MM-DD")
+    ad.add_argument("--until-exists", metavar="PATH")
+    ad.add_argument("--until-gone", metavar="PATH")
+    ad.add_argument("--until", metavar="TEXT", help="free-text end condition, checked by Claude each session")
+    ad.add_argument("--anchor", action="append", default=[], help="path or path:symbol the rule refers to")
+    ad.add_argument("--guard-path", action="append", default=[], help="glob: touching it breaks the rule")
+    ad.add_argument("--guard-command", help="regex: running it breaks the rule")
+    ad.add_argument("--guard-tools", help="comma list, default Edit,Write,MultiEdit,NotebookEdit,Bash")
+    ad.add_argument("--block-after", type=int, default=1, help="breaks allowed before blocking (default 1)")
+    ad.add_argument("--supersedes", action="append", default=[], metavar="ID")
+    ad.add_argument("--force", action="store_true", help="keep it even though it overlaps another entry")
+    ls = sub.add_parser("list")
+    ls.add_argument("--archive", action="store_true")
+    sh = sub.add_parser("show")
+    sh.add_argument("id")
+    rt = sub.add_parser("retire")
+    rt.add_argument("id")
+    rt.add_argument("--reason", required=True)
+    vi = sub.add_parser("violated")
+    vi.add_argument("id")
+    sub.add_parser("status")
+    sub.add_parser("lint")
+    a = p.parse_args()
+    root = core.project_root()
+    globals()["cmd_" + a.cmd](a, root)
+
+
+if __name__ == "__main__":
+    main()
