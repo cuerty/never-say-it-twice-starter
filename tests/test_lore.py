@@ -96,7 +96,7 @@ class LoreTest(unittest.TestCase):
     # ---- secret gate
     def test_secrets_never_reach_disk(self):
         for text in ["Stripe key is " + FAKE_KEY, "db password is " + ENV_SECRET,
-                     "token=Zx81kQpLmN0vB7cR2tY5", "use Bearer abcdefghijklmnopqrstuvwx12",
+                     "token=Zx81kQpLmN0vB7cR2tY5", "use Bear" + "er abcdefghijklmnopqrstuvwx12",
                      "connect via postgres://app:" + "pw123456@db/x", "key Aa9" + "Zq7Rt5Yu3Io1Pp8Ll6Kk"]:
             r = self.lore("add", "--text", text, "--why", "x", ok=False)
             self.assertEqual(r.returncode, 5, text)
