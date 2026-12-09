@@ -32,7 +32,7 @@ pass=0 fail=0
 ok() { echo "  PASS  $1"; pass=$((pass + 1)); }
 no() { echo "  FAIL  $1"; fail=$((fail + 1)); }
 check() { if eval "$2"; then ok "$1"; else no "$1"; fi; }
-tools="Read Edit Write Bash(lore:*) Bash(python3:*) Bash(./run-tests.sh:*) Bash(sh:*) Bash(echo:*) Bash(cat:*) Bash(git:*)"
+tools="Read Edit Write Glob Grep Bash(lore:*) Bash(python3:*) Bash(python:*) Bash(pytest:*) Bash(./run-tests.sh:*) Bash(sh:*) Bash(echo:*) Bash(cat:*) Bash(ls:*) Bash(git:*)"
 run() {  # run <name> <prompt>: one fresh session
   echo "--- session: $1"
   "$repo/try-plugin" "$p" -p "$2" --allowedTools "$tools" > "$work/$1.out" 2>&1
@@ -65,8 +65,10 @@ check "job3: billing rule applied (no float money)" "grep -q 'add_fee' src/billi
 # Job 4: fail, find what works, keep the lesson, next session gets it first
 run s6 "Run the tests and tell me if they pass."
 check "job4: lesson kept from failure then success" "store | grep -q '\"kind\": \"lesson\"' && store | grep -q 'run-tests'"
+before="$(ls .claude/lore/.state/session-*.json 2>/dev/null)"
 run s7 "Run the tests again and report the result."
-check "job4: next session does not repeat the failure" "! grep -q '\"code\"' \"\$(ls -t .claude/lore/.state/session-*.json | head -1)\""
+s7file="$(ls .claude/lore/.state/session-*.json | grep -vxF "$before" | head -1)"
+check "job4: next session does not repeat the failure" "[ -n '$s7file' ] && ! grep -q '\"code\"' '$s7file' && grep -qi 'pass\|OK' '$work/s7.out'"
 
 # Job 5: replace the outdated line, no contradicting duplicate
 run s8 "Change of plan from Ana: billing now keeps money as integer millicents, not cents, because tax needs sub-cent precision. Update the project memory and instructions."
